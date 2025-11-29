@@ -1,0 +1,980 @@
+
+Option Explicit
+
+' ---------------------------------------------------------
+' UNIQUE GLOBAL VARIABLES FOR BUFFER VERSION
+' ---------------------------------------------------------
+Dim gTarget_Buffer As Double
+Dim gStoploss_Buffer As Double
+Dim gBuffer_Points As Double ' New variable for user-defined buffer
+
+' ---------------------------------------------------------
+' MAIN MACRO 1: Run All Timeframes (Buffer Version)
+' ---------------------------------------------------------
+Public Sub RunORB_AllTimeframes_WithSummary_Buffer()
+    Application.ScreenUpdating = False
+    Application.EnableEvents = False
+    On Error GoTo CleanFail
+
+    ' Get Target, Stoploss, AND Buffer from user
+    If Not GetParameters_Buffer() Then
+        Exit Sub
+    End If
+
+    Dim wsSrc As Worksheet
+    Set wsSrc = ActiveSheet
+
+    ' Create a new workbook for processing
+    Dim newWb As Workbook
+    Set newWb = Workbooks.Add
+
+    ' Copy source data to new workbook
+    wsSrc.UsedRange.Copy newWb.Worksheets(1).Range("A1")
+    newWb.Worksheets(1).Name = "SourceData"
+
+    Dim newWsSrc As Worksheet
+    Set newWsSrc = newWb.Worksheets("SourceData")
+
+    ' Clear any existing summary data in the new workbook
+    ClearPreviousOutputs_Buffer newWb
+
+    ' Split data first
+    SplitDataIntoDailySheets_Buffer newWsSrc, newWb
+
+    ' Get minimum available bars
+    Dim maxTimeframe As Integer
+    maxTimeframe = GetMinAvailableBars_Buffer(newWb)
+
+    ' Run from 10 bars to maximum available bars
+    Dim timeframe As Integer
+    For timeframe = 10 To maxTimeframe
+        ' Run backtest with current timeframe
+        Backtest_ORB_AllSheets_Buffer timeframe, newWb
+
+        ' Generate and save summary for current timeframe
+        SaveSummaryForTimeframe_Buffer timeframe, newWb
+
+        ' Clear outputs before next iteration
+        ClearOutputColumns_Buffer newWb
+    Next timeframe
+
+    ' Create final consolidated summary
+    Build_Consolidated_Summary_Buffer newWb
+
+    ' Add parameters info sheet
+    AddParametersSheet_Buffer newWb
+
+    ' Activate the summary sheet for user
+    On Error Resume Next
+    newWb.Worksheets("Consolidated_Summary").Activate
+    On Error GoTo 0
+
+    ' Save the new workbook
+    SaveNewWorkbook_Buffer newWb
+
+CleanExit:
+    Application.EnableEvents = True
+    Application.ScreenUpdating = True
+    MsgBox "ORB (Buffered) backtest completed!" & vbCrLf & _
+           "Timeframes: 10 to " & maxTimeframe & vbCrLf & _
+           "Target: " & gTarget_Buffer & " | Stop: " & gStoploss_Buffer & vbCrLf & _
+           "Buffer Used: " & gBuffer_Points & " points", vbInformation
+    Exit Sub
+CleanFail:
+    MsgBox "Error: " & Err.Description, vbCritical
+    If Not newWb Is Nothing Then
+        newWb.Close SaveChanges:=False
+    End If
+    Resume CleanExit
+End Sub
+
+' ---------------------------------------------------------
+' MAIN MACRO 2: Specific Timeframe (Buffer Version)
+' ---------------------------------------------------------
+Public Sub RunORB_SpecificTimeframe_Buffer()
+    ' Get parameters including buffer
+    If Not GetParameters_Buffer() Then
+        Exit Sub
+    End If
+
+    Dim timeframe As String
+    timeframe = InputBox("Enter timeframe (number of bars):", "ORB Backtest (Buffer)", "15")
+
+    If timeframe = "" Then Exit Sub
+
+    If Not IsNumeric(timeframe) Or Val(timeframe) < 10 Then
+        MsgBox "Please enter a valid number greater than or equal to 10.", vbExclamation
+        Exit Sub
+    End If
+
+    Application.ScreenUpdating = False
+    Application.EnableEvents = False
+    On Error GoTo CleanFail
+
+    Dim wsSrc As Worksheet
+    Set wsSrc = ActiveSheet
+
+    Dim newWb As Workbook
+    Set newWb = Workbooks.Add
+
+    wsSrc.UsedRange.Copy newWb.Worksheets(1).Range("A1")
+    newWb.Worksheets(1).Name = "SourceData"
+
+    Dim newWsSrc As Worksheet
+    Set newWsSrc = newWb.Worksheets("SourceData")
+
+    ClearPreviousOutputs_Buffer newWb
+    SplitDataIntoDailySheets_Buffer newWsSrc, newWb
+
+    ' Run backtest
+    Backtest_ORB_AllSheets_Buffer CInt(timeframe), newWb
+    SaveSummaryForTimeframe_Buffer CInt(timeframe), newWb
+    Build_Consolidated_Summary_Buffer newWb
+    AddParametersSheet_Buffer newWb
+
+    On Error Resume Next
+    newWb.Worksheets("Consolidated_Summary").Activate
+    On Error GoTo 0
+
+    SaveNewWorkbook_Buffer newWb
+
+CleanExit:
+    Application.EnableEvents = True
+    Application.ScreenUpdating = True
+    MsgBox "ORB (Buffered) backtest completed for timeframe " & timeframe & "!" & vbCrLf & _
+           "Buffer: " & gBuffer_Points, vbInformation
+    Exit Sub
+CleanFail:
+    MsgBox "Error: " & Err.Description, vbCritical
+    If Not newWb Is Nothing Then
+        newWb.Close SaveChanges:=False
+    End If
+    Resume CleanExit
+End Sub
+
+' ---------------------------------------------------------
+' HELPER FUNCTIONS (Renamed with _Buffer suffix)
+' ---------------------------------------------------------
+
+Private Function GetParameters_Buffer() As Boolean
+    Dim targetInput As String
+    Dim stoplossInput As String
+    Dim bufferInput As String
+
+    ' 1. Get Target
+    targetInput = InputBox("Enter Target (points):", "ORB Parameters (Buffer)", "15")
+    If targetInput = "" Then GetParameters_Buffer = False: Exit Function
+    If Not IsNumeric(targetInput) Or Val(targetInput) <= 0 Then
+        MsgBox "Invalid Target.", vbExclamation
+        GetParameters_Buffer = False: Exit Function
+    End If
+
+    ' 2. Get Stoploss
+    stoplossInput = InputBox("Enter Stoploss (points):", "ORB Parameters (Buffer)", "5")
+    If stoplossInput = "" Then GetParameters_Buffer = False: Exit Function
+    If Not IsNumeric(stoplossInput) Or Val(stoplossInput) <= 0 Then
+        MsgBox "Invalid Stoploss.", vbExclamation
+        GetParameters_Buffer = False: Exit Function
+    End If
+
+    ' 3. Get Buffer (NEW)
+    bufferInput = InputBox("Enter Buffer Points (Added to High / Subtracted from Low):" & vbCrLf & "Enter 0 for no buffer.", "ORB Parameters (Buffer)", "5")
+    If bufferInput = "" Then GetParameters_Buffer = False: Exit Function
+    If Not IsNumeric(bufferInput) Then
+        MsgBox "Invalid Buffer.", vbExclamation
+        GetParameters_Buffer = False: Exit Function
+    End If
+
+    gTarget_Buffer = CDbl(targetInput)
+    gStoploss_Buffer = CDbl(stoplossInput)
+    gBuffer_Points = CDbl(bufferInput)  ' Store user input param
+
+    GetParameters_Buffer = True
+End Function
+
+Private Sub SaveNewWorkbook_Buffer(ByVal wb As Workbook)
+    Dim defaultName As String
+    ' Added _Buffered to filename
+    defaultName = "ORB_Buffered_Backtest_" & Format(Now, "yyyy-mm-dd_hh-mm-ss") & ".xlsx"
+
+    Dim filePath As Variant
+    filePath = Application.GetSaveAsFilename( _
+        InitialFileName:=defaultName, _
+        FileFilter:="Excel Files (*.xlsx), *.xlsx", _
+        Title:="Save Buffered Backtest Results")
+
+    If filePath <> False Then
+        Application.DisplayAlerts = False
+        wb.SaveAs filePath, FileFormat:=xlOpenXMLWorkbook
+        Application.DisplayAlerts = True
+        MsgBox "Workbook saved successfully to:" & vbCrLf & filePath, vbInformation
+    Else
+        MsgBox "Workbook created but not saved.", vbInformation
+    End If
+End Sub
+
+Private Sub AddParametersSheet_Buffer(ByVal wb As Workbook)
+    Dim wsParams As Worksheet
+    On Error Resume Next
+    Set wsParams = wb.Worksheets("Parameters")
+    If wsParams Is Nothing Then
+        Set wsParams = wb.Worksheets.Add(Before:=wb.Worksheets(1))
+        wsParams.Name = "Parameters"
+    End If
+    On Error GoTo 0
+
+    With wsParams
+        .Range("A1").Value = "ORB (Buffered) Parameters"
+        .Range("A1").Font.Bold = True
+        .Range("A1").Font.Size = 14
+
+        .Range("A3").Value = "Backtest Date:"
+        .Range("B3").Value = Now
+
+        .Range("A4").Value = "Target:"
+        .Range("B4").Value = gTarget_Buffer
+
+        .Range("A5").Value = "Stoploss:"
+        .Range("B5").Value = gStoploss_Buffer
+
+        .Range("A6").Value = "Buffer Points:"
+        .Range("B6").Value = gBuffer_Points
+
+        .Range("A8").Value = "Strategy Rules:"
+        .Range("A9").Value = "1. ORB from first N bars"
+        .Range("A10").Value = "2. Long Entry: ORB High + " & gBuffer_Points
+        .Range("A11").Value = "3. Short Entry: ORB Low - " & gBuffer_Points
+        .Range("A12").Value = "4. Exit at Target/Stop"
+
+        .Columns("A:A").ColumnWidth = 25
+        .Columns("B:B").ColumnWidth = 15
+        .Range("A1:B12").Borders.LineStyle = xlContinuous
+    End With
+End Sub
+
+Private Function GetMinAvailableBars_Buffer(ByVal wb As Workbook) As Integer
+    Dim minBars As Integer
+    minBars = 10000
+    Dim ws As Worksheet
+    For Each ws In wb.Worksheets
+        If HasDayHeaders_Buffer(ws) Then
+            Dim lastRow As Long
+            lastRow = ws.Cells(ws.Rows.Count, "A").End(xlUp).Row
+            Dim availableBars As Integer
+            availableBars = lastRow - 2
+            If availableBars < minBars Then minBars = availableBars
+        End If
+    Next ws
+    If minBars < 10 Then GetMinAvailableBars_Buffer = 10 Else GetMinAvailableBars_Buffer = minBars
+End Function
+
+Private Function GetAvailableBarsForSheet_Buffer(ByVal ws As Worksheet) As Integer
+    Dim lastRow As Long
+    lastRow = ws.Cells(ws.Rows.Count, "A").End(xlUp).Row
+    GetAvailableBarsForSheet_Buffer = lastRow - 2
+End Function
+
+Private Sub SplitDataIntoDailySheets_Buffer(ByVal wsSrc As Worksheet, ByVal wb As Workbook)
+    Dim lastRow As Long: lastRow = wsSrc.Cells(wsSrc.Rows.Count, "A").End(xlUp).Row
+    DeleteExistingDailySheets_Buffer wb
+
+    Dim dict As Object: Set dict = CreateObject("Scripting.Dictionary")
+    Dim r As Long, dKey As Double
+    For r = 2 To lastRow
+        If IsDate(wsSrc.Cells(r, "A").Value) Then
+            dKey = Int(CDbl(wsSrc.Cells(r, "A").Value))
+            If Not dict.Exists(dKey) Then dict.Add dKey, dKey
+        End If
+    Next r
+
+    Dim lastCol As Long
+    lastCol = wsSrc.Cells(1, wsSrc.Columns.Count).End(xlToLeft).Column
+    lastCol = Application.WorksheetFunction.Min(lastCol, 8)
+
+    Dim rngAll As Range
+    Set rngAll = wsSrc.Range(wsSrc.Cells(1, 1), wsSrc.Cells(lastRow, lastCol))
+    If wsSrc.AutoFilterMode Then wsSrc.AutoFilterMode = False
+
+    Dim k As Variant, wsNew As Worksheet, nm As String
+    For Each k In dict.Keys
+        nm = Format(k, "yyyy-mm-dd")
+        Set wsNew = wb.Worksheets.Add(After:=wb.Sheets(wb.Sheets.Count))
+        wsNew.Name = nm
+        rngAll.AutoFilter Field:=1, Criteria1:=">=" & CDbl(k), Operator:=xlAnd, Criteria2:="<" & CDbl(k + 1)
+        rngAll.SpecialCells(xlCellTypeVisible).Copy wsNew.Range("A1")
+        wsSrc.AutoFilterMode = False
+        wsNew.Columns.AutoFit
+    Next k
+End Sub
+
+Private Sub DeleteExistingDailySheets_Buffer(ByVal wb As Workbook)
+    Dim ws As Worksheet
+    Application.DisplayAlerts = False
+    For Each ws In wb.Worksheets
+        If Len(ws.Name) = 10 And Mid$(ws.Name, 5, 1) = "-" And Mid$(ws.Name, 8, 1) = "-" Then
+            On Error Resume Next
+            ws.Delete
+            On Error GoTo 0
+        End If
+    Next ws
+    Application.DisplayAlerts = True
+End Sub
+
+Private Sub Backtest_ORB_AllSheets_Buffer(ByVal timeframe As Integer, ByVal wb As Workbook)
+    Dim ws As Worksheet
+    For Each ws In wb.Worksheets
+        If HasDayHeaders_Buffer(ws) Then
+            If GetAvailableBarsForSheet_Buffer(ws) >= timeframe Then
+                Backtest_ORB_OneSheet_Buffer ws, timeframe
+            End If
+        End If
+    Next ws
+End Sub
+
+Private Function HasDayHeaders_Buffer(ByVal ws As Worksheet) As Boolean
+    On Error Resume Next
+    HasDayHeaders_Buffer = (LCase$(Trim$(CStr(ws.Cells(1, "A").Value))) Like "*date*" _
+                    Or IsDate(ws.Cells(2, "A").Value))
+    On Error GoTo 0
+End Function
+
+' ---------------------------------------------------------
+' CORE LOGIC: Backtest with Variable Buffer
+' ---------------------------------------------------------
+Private Sub Backtest_ORB_OneSheet_Buffer(ByVal ws As Worksheet, ByVal timeframe As Integer)
+    Dim lastRow As Long: lastRow = ws.Cells(ws.Rows.Count, "A").End(xlUp).Row
+    If lastRow < (timeframe + 2) Then Exit Sub
+
+    If Len(CStr(ws.Cells(1, "J").Value)) = 0 Then
+        ws.Cells(1, "J").Value = "Marker"
+        ws.Cells(1, "K").Value = "TradePrice"
+        ws.Cells(1, "L").Value = "Target"
+        ws.Cells(1, "M").Value = "Stop"
+        ws.Cells(1, "N").Value = "PnL"
+        ws.Cells(1, "O").Value = "TradeID"
+        ws.Cells(1, "P").Value = "TimeFrame"
+    End If
+
+    Dim orbHigh As Double, orbLow As Double
+
+    ' -----------------------------------------------------
+    ' DYNAMIC BUFFER LOGIC
+    ' -----------------------------------------------------
+    orbHigh = Application.WorksheetFunction.Max(ws.Range("D2:D" & (timeframe + 1))) + gBuffer_Points
+    orbLow = Application.WorksheetFunction.Min(ws.Range("E2:E" & (timeframe + 1))) - gBuffer_Points
+    ' -----------------------------------------------------
+
+    Dim inTrade As Boolean: inTrade = False
+    Dim isLong As Boolean
+    Dim entryPx As Double, exitPx As Double
+    Dim entryRow As Long, exitRow As Long
+    Dim tgt As Double, sl As Double
+
+    Dim r As Long
+    For r = (timeframe + 2) To lastRow
+        If Not inTrade Then
+            ' Trigger on High >= ORB High (includes buffer)
+            If ws.Cells(r, "D").Value >= orbHigh Then
+                isLong = True: inTrade = True
+                entryPx = orbHigh
+                entryRow = r
+                tgt = entryPx + gTarget_Buffer
+                sl = entryPx - gStoploss_Buffer
+                MarkEntry_Buffer ws, entryRow, entryPx, tgt, sl, "Long", timeframe
+
+            ' Trigger on Low <= ORB Low (includes buffer)
+            ElseIf ws.Cells(r, "E").Value <= orbLow Then
+                isLong = False: inTrade = True
+                entryPx = orbLow
+                entryRow = r
+                tgt = entryPx - gTarget_Buffer
+                sl = entryPx + gStoploss_Buffer
+                MarkEntry_Buffer ws, entryRow, entryPx, tgt, sl, "Short", timeframe
+            End If
+        End If
+
+        If inTrade Then Exit For
+    Next r
+
+    If Not inTrade Then Exit Sub
+
+    Dim rr As Long, opx As Double
+    exitPx = 0
+    For rr = entryRow + 1 To lastRow
+        opx = ws.Cells(rr, "F").Value
+        If isLong Then
+            If opx <= sl Then
+                exitPx = opx: exitRow = rr: Exit For
+            ElseIf opx >= tgt Then
+                exitPx = opx: exitRow = rr: Exit For
+            End If
+        Else
+            If opx >= sl Then
+                exitPx = opx: exitRow = rr: Exit For
+            ElseIf opx <= tgt Then
+                exitPx = opx: exitRow = rr: Exit For
+            End If
+        End If
+    Next rr
+
+    If exitPx = 0 Then
+        exitRow = lastRow
+        exitPx = ws.Cells(exitRow, "B").Value
+    End If
+
+    MarkExit_Buffer ws, exitRow, exitPx, entryPx, isLong, timeframe
+End Sub
+
+Private Sub MarkEntry_Buffer(ByVal ws As Worksheet, ByVal r As Long, ByVal px As Double, _
+                      ByVal tgt As Double, ByVal sl As Double, ByVal side As String, _
+                      ByVal timeframe As Integer)
+    ws.Cells(r, "J").Value = "Entry " & side
+    ws.Cells(r, "K").Value = px
+    ws.Cells(r, "L").Value = tgt
+    ws.Cells(r, "M").Value = sl
+    ws.Cells(r, "O").Value = Format$(Now, "yyyymmdd") & "-" & side & "-" & timeframe
+    ws.Cells(r, "P").Value = timeframe
+    ws.Rows(r).Interior.Color = RGB(226, 239, 218)
+End Sub
+
+Private Sub MarkExit_Buffer(ByVal ws As Worksheet, ByVal r As Long, ByVal px As Double, _
+                     ByVal entryPx As Double, ByVal isLong As Boolean, ByVal timeframe As Integer)
+    Dim pnl As Double
+    If isLong Then
+        pnl = px - entryPx
+    Else
+        pnl = entryPx - px
+    End If
+    ws.Cells(r, "J").Value = "Exit"
+    ws.Cells(r, "K").Value = px
+    ws.Cells(r, "N").Value = pnl
+    ws.Cells(r, "P").Value = timeframe
+    ws.Rows(r).Interior.Color = RGB(255, 242, 204)
+End Sub
+
+Private Sub ClearPreviousOutputs_Buffer(ByVal wb As Workbook)
+    On Error Resume Next
+    Application.DisplayAlerts = False
+    wb.Worksheets("Consolidated_Summary").Delete
+    wb.Worksheets("Parameters").Delete
+    Application.DisplayAlerts = True
+    On Error GoTo 0
+End Sub
+
+Private Sub ClearOutputColumns_Buffer(ByVal wb As Workbook)
+    Dim ws As Worksheet
+    For Each ws In wb.Worksheets
+        If HasDayHeaders_Buffer(ws) Then
+            If ws.Cells(1, "J").Value = "Marker" Then
+                ws.Range("J:P").ClearContents
+                ws.Range("J1:P1").Value = Array("Marker", "TradePrice", "Target", "Stop", "PnL", "TradeID", "TimeFrame")
+            End If
+        End If
+    Next ws
+End Sub
+
+Private Sub SaveSummaryForTimeframe_Buffer(ByVal timeframe As Integer, ByVal wb As Workbook)
+    Dim wsSum As Worksheet
+    On Error Resume Next
+    Set wsSum = wb.Worksheets("Consolidated_Summary")
+    If wsSum Is Nothing Then
+        Set wsSum = wb.Worksheets.Add(After:=wb.Sheets(wb.Sheets.Count))
+        wsSum.Name = "Consolidated_Summary"
+        wsSum.Range("A1").Value = "TimeFrame"
+        wsSum.Range("B1").Value = "Date"
+        wsSum.Range("C1").Value = "Day"
+        wsSum.Range("D1").Value = "Profit/Loss (pts)"
+        wsSum.Range("E1").Value = "Points Gained (Abs)"
+        wsSum.Range("F1").Value = "Direction"
+        wsSum.Range("G1").Value = "EntryPrice"
+        wsSum.Range("H1").Value = "ExitPrice"
+        wsSum.Range("I1").Value = "EntryTime"
+        wsSum.Range("J1").Value = "ExitTime"
+        With wsSum.Range("A1:J1")
+            .Font.Bold = True
+            .Interior.Color = RGB(200, 200, 200)
+            .HorizontalAlignment = xlCenter
+        End With
+    End If
+    On Error GoTo 0
+
+    Dim rSum As Long: rSum = wsSum.Cells(wsSum.Rows.Count, "A").End(xlUp).Row
+    If rSum = 1 Then rSum = 2 Else rSum = rSum + 1
+
+    Dim ws As Worksheet
+    For Each ws In wb.Worksheets
+        If Len(ws.Name) = 10 And Mid$(ws.Name, 5, 1) = "-" And Mid$(ws.Name, 8, 1) = "-" Then
+            Dim lastRow As Long: lastRow = ws.Cells(ws.Rows.Count, "A").End(xlUp).Row
+            If lastRow >= 2 Then
+                Dim r As Long, found As Boolean
+                Dim direction As String, entryPrice As Double, exitPrice As Double
+                Dim entryTime As Date, exitTime As Date, pnl As Variant
+                found = False
+
+                For r = lastRow To 2 Step -1
+                    If CStr(ws.Cells(r, "J").Value) = "Exit" And ws.Cells(r, "P").Value = timeframe Then
+                        pnl = ws.Cells(r, "N").Value
+                        exitPrice = ws.Cells(r, "K").Value
+                        exitTime = ws.Cells(r, "A").Value
+                        Dim entryR As Long
+                        For entryR = r To 2 Step -1
+                            If (CStr(ws.Cells(entryR, "J").Value) Like "Entry *" And _
+                                ws.Cells(entryR, "P").Value = timeframe) Then
+                                direction = Replace(ws.Cells(entryR, "J").Value, "Entry ", "")
+                                entryPrice = ws.Cells(entryR, "K").Value
+                                entryTime = ws.Cells(entryR, "A").Value
+                                found = True
+                                Exit For
+                            End If
+                        Next entryR
+                        Exit For
+                    End If
+                Next r
+
+                If found Then
+                    Dim d As Date
+                    On Error Resume Next
+                    d = DateSerial(CInt(Left$(ws.Name, 4)), CInt(Mid$(ws.Name, 6, 2)), CInt(Right$(ws.Name, 2)))
+                    If Err.Number <> 0 Then d = CDate(Int(CDbl(ws.Cells(2, "A").Value)))
+                    On Error GoTo 0
+
+                    wsSum.Cells(rSum, "A").Value = timeframe
+                    wsSum.Cells(rSum, "B").Value = d
+                    wsSum.Cells(rSum, "B").NumberFormat = "yyyy-mm-dd"
+                    wsSum.Cells(rSum, "C").Value = Format(d, "dddd")
+                    wsSum.Cells(rSum, "D").Value = pnl
+                    wsSum.Cells(rSum, "E").Value = Abs(pnl)
+                    wsSum.Cells(rSum, "F").Value = direction
+                    wsSum.Cells(rSum, "G").Value = entryPrice
+                    wsSum.Cells(rSum, "H").Value = exitPrice
+                    wsSum.Cells(rSum, "I").Value = entryTime
+                    wsSum.Cells(rSum, "J").Value = exitTime
+                    wsSum.Cells(rSum, "I").NumberFormat = "hh:mm:ss"
+                    wsSum.Cells(rSum, "J").NumberFormat = "hh:mm:ss"
+
+                    If pnl > 0 Then
+                        wsSum.Cells(rSum, "D").Font.Color = RGB(0, 176, 80)
+                        wsSum.Cells(rSum, "D").Interior.Color = RGB(235, 255, 235)
+                    ElseIf pnl < 0 Then
+                        wsSum.Cells(rSum, "D").Font.Color = RGB(192, 0, 0)
+                        wsSum.Cells(rSum, "D").Interior.Color = RGB(255, 235, 235)
+                    Else
+                        wsSum.Cells(rSum, "D").Font.Color = RGB(0, 0, 0)
+                    End If
+                    rSum = rSum + 1
+                End If
+            End If
+        End If
+    Next ws
+    wsSum.Columns("A:J").AutoFit
+End Sub
+
+Private Sub Build_Consolidated_Summary_Buffer(ByVal wb As Workbook)
+    Dim wsSum As Worksheet
+    On Error Resume Next
+    Set wsSum = wb.Worksheets("Consolidated_Summary")
+    If wsSum Is Nothing Then Exit Sub
+
+    Dim lastRow As Long: lastRow = wsSum.Cells(wsSum.Rows.Count, "A").End(xlUp).Row
+    wsSum.Cells(lastRow + 2, "A").Value = "TimeFrame Summary"
+    wsSum.Cells(lastRow + 2, "A").Font.Bold = True
+    wsSum.Cells(lastRow + 2, "A").Font.Size = 12
+
+    wsSum.Cells(lastRow + 3, "A").Value = "TimeFrame"
+    wsSum.Cells(lastRow + 3, "B").Value = "Total Trades"
+    wsSum.Cells(lastRow + 3, "C").Value = "Winning Trades"
+    wsSum.Cells(lastRow + 3, "D").Value = "Losing Trades"
+    wsSum.Cells(lastRow + 3, "E").Value = "Win Rate %"
+    wsSum.Cells(lastRow + 3, "F").Value = "Total PnL"
+    wsSum.Cells(lastRow + 3, "G").Value = "Avg PnL"
+    wsSum.Cells(lastRow + 3, "H").Value = "Max PnL"
+    wsSum.Cells(lastRow + 3, "I").Value = "Min PnL"
+
+    With wsSum.Range("A" & lastRow + 3 & ":I" & lastRow + 3)
+        .Font.Bold = True
+        .Interior.Color = RGB(180, 180, 180)
+        .HorizontalAlignment = xlCenter
+    End With
+
+    Dim summaryRow As Long: summaryRow = lastRow + 4
+    Dim timeframe As Integer
+    Dim dict As Object: Set dict = CreateObject("Scripting.Dictionary")
+
+    Dim r As Long
+    For r = 2 To lastRow
+        timeframe = wsSum.Cells(r, "A").Value
+        If Not dict.Exists(timeframe) Then
+            dict.Add timeframe, Array(0, 0, 0, 0, 0, -10000, 10000)
+        End If
+
+        Dim data: data = dict(timeframe)
+        data(0) = data(0) + 1
+        data(3) = data(3) + wsSum.Cells(r, "D").Value
+        data(4) = data(4) + 1
+
+        If wsSum.Cells(r, "D").Value > 0 Then
+            data(1) = data(1) + 1
+        ElseIf wsSum.Cells(r, "D").Value < 0 Then
+            data(2) = data(2) + 1
+        End If
+        If wsSum.Cells(r, "D").Value > data(5) Then data(5) = wsSum.Cells(r, "D").Value
+        If wsSum.Cells(r, "D").Value < data(6) Then data(6) = wsSum.Cells(r, "D").Value
+        dict(timeframe) = data
+    Next r
+
+    Dim key As Variant
+    For Each key In dict.Keys
+        data = dict(key)
+        wsSum.Cells(summaryRow, "A").Value = key
+        wsSum.Cells(summaryRow, "B").Value = data(0)
+        wsSum.Cells(summaryRow, "C").Value = data(1)
+        wsSum.Cells(summaryRow, "D").Value = data(2)
+        If data(0) > 0 Then wsSum.Cells(summaryRow, "E").Value = data(1) / data(0) * 100 Else wsSum.Cells(summaryRow, "E").Value = 0
+        wsSum.Cells(summaryRow, "E").NumberFormat = "0.00"
+        wsSum.Cells(summaryRow, "F").Value = data(3)
+        If data(4) > 0 Then wsSum.Cells(summaryRow, "G").Value = data(3) / data(4) Else wsSum.Cells(summaryRow, "G").Value = 0
+        wsSum.Cells(summaryRow, "H").Value = data(5)
+        wsSum.Cells(summaryRow, "I").Value = data(6)
+        summaryRow = summaryRow + 1
+    Next key
+
+    ' Weekly Analysis
+    Dim weeklyStartRow As Long: weeklyStartRow = summaryRow + 2
+    wsSum.Cells(weeklyStartRow, "A").Value = "Weekly Performance"
+    wsSum.Cells(weeklyStartRow, "A").Font.Bold = True
+    wsSum.Cells(weeklyStartRow, "A").Font.Size = 12
+    weeklyStartRow = weeklyStartRow + 1
+
+    wsSum.Cells(weeklyStartRow, "A").Value = "TimeFrame"
+    wsSum.Cells(weeklyStartRow, "B").Value = "Year"
+    wsSum.Cells(weeklyStartRow, "C").Value = "Month"
+    wsSum.Cells(weeklyStartRow, "D").Value = "Week"
+    wsSum.Cells(weeklyStartRow, "E").Value = "Week Start"
+    wsSum.Cells(weeklyStartRow, "F").Value = "Week End"
+    wsSum.Cells(weeklyStartRow, "G").Value = "Total Trades"
+    wsSum.Cells(weeklyStartRow, "H").Value = "Winning Trades"
+    wsSum.Cells(weeklyStartRow, "I").Value = "Losing Trades"
+    wsSum.Cells(weeklyStartRow, "J").Value = "Win Rate %"
+    wsSum.Cells(weeklyStartRow, "K").Value = "Weekly PnL"
+    wsSum.Cells(weeklyStartRow, "L").Value = "Avg PnL per Trade"
+
+    With wsSum.Range("A" & weeklyStartRow & ":L" & weeklyStartRow)
+        .Font.Bold = True
+        .Interior.Color = RGB(180, 200, 230)
+        .HorizontalAlignment = xlCenter
+    End With
+
+    Dim weeklyRow As Long: weeklyRow = weeklyStartRow + 1
+    Dim weeklyDict As Object: Set weeklyDict = CreateObject("Scripting.Dictionary")
+
+    For r = 2 To lastRow
+        timeframe = wsSum.Cells(r, "A").Value
+        Dim tradeDate As Date: tradeDate = wsSum.Cells(r, "B").Value
+        Dim pnl As Double: pnl = wsSum.Cells(r, "D").Value
+
+        Dim yearNum As Integer: yearNum = Year(tradeDate)
+        Dim monthNum As Integer: monthNum = Month(tradeDate)
+        Dim weekNum As Integer: weekNum = Application.WorksheetFunction.weekNum(tradeDate, vbMonday)
+        Dim weekStart As Date: weekStart = tradeDate - Weekday(tradeDate, vbMonday) + 1
+        Dim weekEnd As Date: weekEnd = weekStart + 6
+
+        Dim weekKey As String: weekKey = timeframe & "|" & yearNum & "|" & weekNum
+
+        If Not weeklyDict.Exists(weekKey) Then
+            weeklyDict.Add weekKey, Array(timeframe, yearNum, monthNum, weekNum, weekStart, weekEnd, 0, 0, 0, 0)
+        End If
+
+        Dim weekData: weekData = weeklyDict(weekKey)
+        weekData(6) = weekData(6) + 1
+        weekData(9) = weekData(9) + pnl
+        If pnl > 0 Then weekData(7) = weekData(7) + 1 Else If pnl < 0 Then weekData(8) = weekData(8) + 1
+        weeklyDict(weekKey) = weekData
+    Next r
+
+    Dim weekKeyVar As Variant
+    For Each weekKeyVar In weeklyDict.Keys
+        Dim weekDataVar: weekDataVar = weeklyDict(weekKeyVar)
+        wsSum.Cells(weeklyRow, "A").Value = weekDataVar(0)
+        wsSum.Cells(weeklyRow, "B").Value = weekDataVar(1)
+        wsSum.Cells(weeklyRow, "C").Value = weekDataVar(2)
+        wsSum.Cells(weeklyRow, "D").Value = weekDataVar(3)
+        wsSum.Cells(weeklyRow, "E").Value = weekDataVar(4)
+        wsSum.Cells(weeklyRow, "E").NumberFormat = "yyyy-mm-dd"
+        wsSum.Cells(weeklyRow, "F").Value = weekDataVar(5)
+        wsSum.Cells(weeklyRow, "F").NumberFormat = "yyyy-mm-dd"
+        wsSum.Cells(weeklyRow, "G").Value = weekDataVar(6)
+        wsSum.Cells(weeklyRow, "H").Value = weekDataVar(7)
+        wsSum.Cells(weeklyRow, "I").Value = weekDataVar(8)
+        If weekDataVar(6) > 0 Then wsSum.Cells(weeklyRow, "J").Value = weekDataVar(7) / weekDataVar(6) * 100 Else wsSum.Cells(weeklyRow, "J").Value = 0
+        wsSum.Cells(weeklyRow, "J").NumberFormat = "0.00"
+        wsSum.Cells(weeklyRow, "K").Value = weekDataVar(9)
+        If weekDataVar(6) > 0 Then wsSum.Cells(weeklyRow, "L").Value = weekDataVar(9) / weekDataVar(6) Else wsSum.Cells(weeklyRow, "L").Value = 0
+
+        If weekDataVar(9) > 0 Then
+            wsSum.Cells(weeklyRow, "K").Font.Color = RGB(0, 176, 80)
+            wsSum.Cells(weeklyRow, "K").Interior.Color = RGB(235, 255, 235)
+        ElseIf weekDataVar(9) < 0 Then
+            wsSum.Cells(weeklyRow, "K").Font.Color = RGB(192, 0, 0)
+            wsSum.Cells(weeklyRow, "K").Interior.Color = RGB(255, 235, 235)
+        End If
+        weeklyRow = weeklyRow + 1
+    Next weekKeyVar
+
+    ' Day of Week Analysis
+    Dim dayOfWeekStartRow As Long: dayOfWeekStartRow = weeklyRow + 2
+    wsSum.Cells(dayOfWeekStartRow, "A").Value = "Win Percentage"
+    wsSum.Cells(dayOfWeekStartRow, "A").Font.Bold = True
+    wsSum.Cells(dayOfWeekStartRow, "A").Font.Size = 12
+    dayOfWeekStartRow = dayOfWeekStartRow + 1
+
+    wsSum.Cells(dayOfWeekStartRow, "A").Value = "TimeFrame"
+    wsSum.Cells(dayOfWeekStartRow, "B").Value = "Mon Win%"
+    wsSum.Cells(dayOfWeekStartRow, "C").Value = "Tue Win%"
+    wsSum.Cells(dayOfWeekStartRow, "D").Value = "Wed Win%"
+    wsSum.Cells(dayOfWeekStartRow, "E").Value = "Thu Win%"
+    wsSum.Cells(dayOfWeekStartRow, "F").Value = "Fri Win%"
+    wsSum.Cells(dayOfWeekStartRow, "G").Value = "Sat Win%"
+    wsSum.Cells(dayOfWeekStartRow, "H").Value = "Sun Win%"
+    wsSum.Cells(dayOfWeekStartRow, "I").Value = "Total Trades"
+
+    With wsSum.Range("A" & dayOfWeekStartRow & ":I" & dayOfWeekStartRow)
+        .Font.Bold = True
+        .Interior.Color = RGB(230, 180, 230)
+        .HorizontalAlignment = xlCenter
+    End With
+
+    Dim dayOfWeekRow As Long: dayOfWeekRow = dayOfWeekStartRow + 1
+    Dim dayOfWeekDict As Object: Set dayOfWeekDict = CreateObject("Scripting.Dictionary")
+
+    For r = 2 To lastRow
+        timeframe = wsSum.Cells(r, "A").Value
+        tradeDate = wsSum.Cells(r, "B").Value
+        pnl = wsSum.Cells(r, "D").Value
+        Dim dayOfWeek As Integer: dayOfWeek = Weekday(tradeDate, vbMonday)
+        Dim tfKey As String: tfKey = CStr(timeframe)
+
+        If Not dayOfWeekDict.Exists(tfKey) Then
+            dayOfWeekDict.Add tfKey, Array(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        End If
+
+        Dim dowData: dowData = dayOfWeekDict(tfKey)
+        Dim dayIndex As Integer: dayIndex = (dayOfWeek - 1) * 2
+        dowData(dayIndex) = dowData(dayIndex) + 1
+        If pnl > 0 Then dowData(dayIndex + 1) = dowData(dayIndex + 1) + 1
+        dowData(14) = dowData(14) + 1
+        dayOfWeekDict(tfKey) = dowData
+    Next r
+
+    Dim tfKeyVar As Variant
+    For Each tfKeyVar In dayOfWeekDict.Keys
+        Dim dowDataVar: dowDataVar = dayOfWeekDict(tfKeyVar)
+        wsSum.Cells(dayOfWeekRow, "A").Value = tfKeyVar
+        Dim j As Integer
+        For j = 0 To 6
+            Dim totalTrades As Long: totalTrades = dowDataVar(j * 2)
+            Dim winningTrades As Long: winningTrades = dowDataVar(j * 2 + 1)
+            If totalTrades > 0 Then
+                Dim winPercentage As Double: winPercentage = winningTrades / totalTrades
+                wsSum.Cells(dayOfWeekRow, j + 2).Value = winPercentage
+                wsSum.Cells(dayOfWeekRow, j + 2).NumberFormat = "0.00%"
+                If winPercentage >= 0.6 Then
+                    wsSum.Cells(dayOfWeekRow, j + 2).Interior.Color = RGB(200, 255, 200)
+                ElseIf winPercentage <= 0.4 Then
+                    wsSum.Cells(dayOfWeekRow, j + 2).Interior.Color = RGB(255, 200, 200)
+                Else
+                    wsSum.Cells(dayOfWeekRow, j + 2).Interior.Color = RGB(255, 255, 200)
+                End If
+            Else
+                wsSum.Cells(dayOfWeekRow, j + 2).Value = "N/A"
+                wsSum.Cells(dayOfWeekRow, j + 2).Interior.Color = RGB(240, 240, 240)
+            End If
+        Next j
+        wsSum.Cells(dayOfWeekRow, "I").Value = dowDataVar(14)
+        dayOfWeekRow = dayOfWeekRow + 1
+    Next tfKeyVar
+
+    '----------------------------------------------------------------------------------
+    ' NEW: Add First Week Analysis (Buffered Version)
+    '----------------------------------------------------------------------------------
+    Dim firstWeekStartRow As Long: firstWeekStartRow = dayOfWeekRow + 2
+    wsSum.Cells(firstWeekStartRow, "A").Value = "First Week Analysis"
+    wsSum.Cells(firstWeekStartRow, "A").Font.Bold = True
+    wsSum.Cells(firstWeekStartRow, "A").Font.Size = 12
+    firstWeekStartRow = firstWeekStartRow + 1
+
+    wsSum.Cells(firstWeekStartRow, "A").Value = "Weekday"
+    wsSum.Cells(firstWeekStartRow, "B").Value = "TimeFrame"
+    wsSum.Cells(firstWeekStartRow, "C").Value = "Series Length"
+    wsSum.Cells(firstWeekStartRow, "D").Value = "Total PnL"
+    wsSum.Cells(firstWeekStartRow, "E").Value = "Avg PnL"
+    wsSum.Cells(firstWeekStartRow, "F").Value = "Frequency"
+    wsSum.Cells(firstWeekStartRow, "G").Value = "Success Rate %"
+
+    With wsSum.Range("A" & firstWeekStartRow & ":G" & firstWeekStartRow)
+        .Font.Bold = True
+        .Interior.Color = RGB(180, 230, 180)
+        .HorizontalAlignment = xlCenter
+    End With
+
+    Dim firstWeekRow As Long: firstWeekRow = firstWeekStartRow + 1
+    Dim timeframeData As Object: Set timeframeData = CreateObject("Scripting.Dictionary")
+
+    For r = 2 To lastRow
+        timeframe = wsSum.Cells(r, "A").Value
+        tradeDate = wsSum.Cells(r, "B").Value
+        pnl = wsSum.Cells(r, "D").Value
+
+        Dim weekdayName As String: weekdayName = Format(tradeDate, "dddd")
+        Dim weekdayNum As Integer: weekdayNum = Weekday(tradeDate, vbMonday)
+
+        If weekdayNum >= 1 And weekdayNum <= 5 Then
+            If Day(tradeDate) <= 7 Then
+                Dim tfWeekKey As String: tfWeekKey = weekdayName & "|" & timeframe
+                If Not timeframeData.Exists(tfWeekKey) Then
+                    timeframeData.Add tfWeekKey, Array(0, 0, 0)
+                End If
+                Dim tfData: tfData = timeframeData(tfWeekKey)
+                tfData(0) = tfData(0) + 1
+                tfData(2) = tfData(2) + pnl
+                If pnl > 0 Then tfData(1) = tfData(1) + 1
+                timeframeData(tfWeekKey) = tfData
+            End If
+        End If
+    Next r
+
+    Dim weekdayTFs As Object: Set weekdayTFs = CreateObject("Scripting.Dictionary")
+    Dim dataKey As Variant
+    For Each dataKey In timeframeData.Keys
+        Dim parts() As String: parts = Split(dataKey, "|")
+        Dim wdName As String: wdName = parts(0)
+        Dim tfVal As Integer: tfVal = CInt(parts(1))
+
+        If Not weekdayTFs.Exists(wdName) Then weekdayTFs.Add wdName, CreateObject("Scripting.Dictionary")
+        Dim wdDict As Object: Set wdDict = weekdayTFs(wdName)
+        tfData = timeframeData(dataKey)
+
+        If tfData(2) > 0 Then
+            Dim successRate As Double
+            If tfData(0) > 0 Then successRate = tfData(1) / tfData(0) Else successRate = 0
+            If Not wdDict.Exists(tfVal) Then wdDict.Add tfVal, Array(successRate, tfData(2), tfData(0), tfData(1))
+        End If
+    Next dataKey
+
+    Dim weekdayKey As Variant
+    For Each weekdayKey In weekdayTFs.Keys
+        Set wdDict = weekdayTFs(weekdayKey)
+        Dim tfList() As Integer
+        Dim tfCount As Integer: tfCount = 0
+        ReDim tfList(wdDict.Count - 1)
+        Dim tf As Variant
+        For Each tf In wdDict.Keys
+            tfList(tfCount) = tf
+            tfCount = tfCount + 1
+        Next tf
+
+        If tfCount > 1 Then Call BubbleSort_Buffer(tfList)
+
+        Dim seriesStartersDict As Object: Set seriesStartersDict = CreateObject("Scripting.Dictionary")
+        Dim idx As Integer: idx = 0
+        While idx < tfCount
+            Dim currentSeriesLength As Integer: currentSeriesLength = 1
+            Dim k As Integer: k = idx + 1
+            Do While k < tfCount
+                If tfList(k) = tfList(k - 1) + 1 Then
+                    currentSeriesLength = currentSeriesLength + 1
+                    k = k + 1
+                Else
+                    Exit Do
+                End If
+            Loop
+            If currentSeriesLength >= 2 Then
+                Dim startTF As Integer: startTF = tfList(idx)
+                If Not seriesStartersDict.Exists(startTF) Then
+                    seriesStartersDict.Add startTF, currentSeriesLength
+                Else
+                    If currentSeriesLength > seriesStartersDict(startTF) Then seriesStartersDict(startTF) = currentSeriesLength
+                End If
+                idx = idx + currentSeriesLength
+            Else
+                idx = idx + 1
+            End If
+        Wend
+
+        Dim starterTF As Variant
+        For Each starterTF In seriesStartersDict.Keys
+            Dim starterData: starterData = wdDict(starterTF)
+            Dim starterSuccessRate As Double: starterSuccessRate = starterData(0) * 100
+            Dim starterAvgPnL As Double
+            If starterData(2) > 0 Then starterAvgPnL = starterData(1) / starterData(2) Else starterAvgPnL = 0
+
+            wsSum.Cells(firstWeekRow, "A").Value = weekdayKey
+            wsSum.Cells(firstWeekRow, "B").Value = starterTF
+            wsSum.Cells(firstWeekRow, "C").Value = seriesStartersDict(starterTF)
+            wsSum.Cells(firstWeekRow, "D").Value = starterData(1)
+            wsSum.Cells(firstWeekRow, "E").Value = starterAvgPnL
+            wsSum.Cells(firstWeekRow, "F").Value = starterData(2)
+            wsSum.Cells(firstWeekRow, "G").Value = starterSuccessRate
+            wsSum.Cells(firstWeekRow, "G").NumberFormat = "0.00"
+
+            If seriesStartersDict(starterTF) >= 4 Then
+                wsSum.Range("A" & firstWeekRow & ":G" & firstWeekRow).Interior.Color = RGB(200, 255, 200)
+            ElseIf seriesStartersDict(starterTF) = 3 Then
+                wsSum.Range("A" & firstWeekRow & ":G" & firstWeekRow).Interior.Color = RGB(255, 255, 200)
+            Else
+                wsSum.Range("A" & firstWeekRow & ":G" & firstWeekRow).Interior.Color = RGB(255, 235, 235)
+            End If
+            firstWeekRow = firstWeekRow + 1
+        Next starterTF
+    Next weekdayKey
+
+    If firstWeekRow = firstWeekStartRow + 1 Then
+        wsSum.Cells(firstWeekRow, "A").Value = "No positive timeframe series found in 1st week data"
+        firstWeekRow = firstWeekRow + 1
+    End If
+    '----------------------------------------------------------------------------------
+
+    wsSum.Columns("A:L").AutoFit
+
+    Dim finalSummaryRow As Long: finalSummaryRow = firstWeekRow + 2
+    wsSum.Cells(finalSummaryRow, "A").Value = "Overall Summary"
+    wsSum.Cells(finalSummaryRow, "A").Font.Bold = True
+    wsSum.Cells(finalSummaryRow + 1, "A").Value = "Total Timeframes Tested: " & dict.Count
+    wsSum.Cells(finalSummaryRow + 2, "A").Value = "Total Trades: " & (lastRow - 1)
+    wsSum.Cells(finalSummaryRow + 3, "A").Value = "Weeks Analyzed: " & weeklyDict.Count
+    wsSum.Cells(finalSummaryRow + 4, "A").Value = "Weekday Series Found: " & (firstWeekRow - firstWeekStartRow - 1)
+    wsSum.Cells(finalSummaryRow + 5, "A").Value = "Target: " & gTarget_Buffer & " points"
+    wsSum.Cells(finalSummaryRow + 6, "A").Value = "Stoploss: " & gStoploss_Buffer & " points"
+    wsSum.Cells(finalSummaryRow + 7, "A").Value = "Buffer: " & gBuffer_Points & " points"
+
+    With wsSum.Range("A" & lastRow + 3 & ":I" & summaryRow - 1)
+        .Borders.LineStyle = xlContinuous
+        .Borders.Weight = xlThin
+    End With
+    With wsSum.Range("A" & weeklyStartRow & ":L" & weeklyRow - 1)
+        .Borders.LineStyle = xlContinuous
+        .Borders.Weight = xlThin
+    End With
+    With wsSum.Range("A" & dayOfWeekStartRow & ":I" & dayOfWeekRow - 1)
+        .Borders.LineStyle = xlContinuous
+        .Borders.Weight = xlThin
+    End With
+    With wsSum.Range("A" & firstWeekStartRow & ":G" & firstWeekRow - 1)
+        .Borders.LineStyle = xlContinuous
+        .Borders.Weight = xlThin
+    End With
+End Sub
+
+Private Sub BubbleSort_Buffer(arr() As Integer)
+    Dim i As Long, j As Long
+    Dim temp As Integer
+    For i = LBound(arr) To UBound(arr) - 1
+        For j = i + 1 To UBound(arr)
+            If arr(i) > arr(j) Then
+                temp = arr(i)
+                arr(i) = arr(j)
+                arr(j) = temp
+            End If
+        Next j
+    Next i
+End Sub
+
